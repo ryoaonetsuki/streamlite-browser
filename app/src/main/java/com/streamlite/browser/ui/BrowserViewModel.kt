@@ -22,8 +22,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 data class BrowserUiState(
     val isHomeVisible: Boolean = true,
@@ -402,9 +405,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openFullscreenPlayer(context: Context, video: DetectedVideo) {
+        // Resolve master playlist to best variant before playing
+        val resolvedUrl = if (video.isMasterPlaylist) {
+            resolveMasterPlaylistIfNeeded(video.url, video.headers)
+        } else {
+            video.url
+        }
+
         val intent = VideoPlayerActivity.createIntent(
             context = context,
-            url = video.url,
+            url = resolvedUrl,
             title = video.title,
             headers = video.headers,
             streamType = video.type,
@@ -440,6 +450,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun streamPriority(video: DetectedVideo): Int {
         if (video.isLikelyAd) return -10
+        // Deprioritize master playlists - they're not directly playable
+        val masterPenalty = if (video.isMasterPlaylist) -50 else 0
         val base = when (video.type) {
             StreamType.HLS -> 40
             StreamType.DASH -> 30
@@ -447,6 +459,63 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             StreamType.WEBM -> 10
             StreamType.OTHER -> 5
         }
-        return base + if (video.isMasterPlaylist) 15 else 0
+        return base + masterPenalty
+    }
+
+    /**
+     * Resolve master HLS playlist to best variant (highest bandwidth).
+     * Returns the media playlist URL if successful, or original URL if already a media playlist.
+     */
+    private fun resolveMasterPlaylistIfNeeded(url: String, headers: Map<String, String>): String {
+        if (!url.lowercase().contains(".m3u8")) return url
+        return try {
+            val client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+
+            val request = okhttp3.Request.Builder()
+                .url(url)
+                .headers(okhttp3.Headers.of(headers))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use url
+                val body = response.body?.string() ?: return@use url
+                val lines = body.lines().map { it.trim() }
+
+                // If not a master playlist, return as-is
+                if (!lines.any { it.startsWith("#EXT-X-STREAM-INF") }) return@use url
+
+                // Parse master playlist for best bandwidth variant
+                var bestBandwidth = -1L
+                var bestVariantUrl: String? = null
+
+                for (i in lines.indices) {
+                    val line = lines[i]
+                    if (line.startsWith("#EXT-X-STREAM-INF")) {
+                        val bwMatch = java.util.regex.Pattern.compile("BANDWIDTH=(\\d+)").matcher(line)
+                        val bw = if (bwMatch.find()) bwMatch.group(1).toLongOrNull() ?: 0L else 0L
+                        val nextUri = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                        if (nextUri != null && bw >= bestBandwidth) {
+                            bestBandwidth = bw
+                            bestVariantUrl = resolveRelativeUrl(url, nextUri)
+                        }
+                    }
+                }
+
+                bestVariantUrl ?: url
+            }
+        } catch (e: Exception) {
+            url
+        }
+    }
+
+    private fun resolveRelativeUrl(baseUrl: String, relative: String): String {
+        return try {
+            java.net.URI(baseUrl).resolve(relative).toString()
+        } catch (e: Exception) {
+            relative
+        }
     }
 }

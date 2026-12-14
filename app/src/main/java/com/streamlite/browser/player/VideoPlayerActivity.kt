@@ -21,7 +21,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -32,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -43,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -53,14 +58,22 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.upstream.DefaultHttpDataSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.streamlite.browser.model.StreamType
 import com.streamlite.browser.ui.theme.StreamLiteTheme
+import okhttp3.OkHttpClient
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
 
 /**
  * Built-in fullscreen native Media3 (ExoPlayer) activity for playing scraped HLS/DASH/MP4 streams
@@ -160,26 +173,59 @@ private fun FullscreenPlayerScreen(
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var showSpeedMenu by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var retryCount by remember { mutableIntStateOf(0) }
+    val maxRetries = 3
 
-    val exoPlayer = remember(streamUrl, headers, proxyHost, proxyPort) {
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .apply {
-                // Apply all captured headers (Referer, Cookie, User-Agent, Origin, etc.)
-                if (headers.isNotEmpty()) {
-                    setDefaultRequestProperties(headers)
-                }
-                // Proxy support: route traffic through configured HTTP proxy
-                if (proxyHost.isNotBlank()) {
-                    setDefaultRequestProperties(
-                        mapOf(
-                            "Proxy-Host" to proxyHost,
-                            "Proxy-Port" to proxyPort.toString()
-                        )
-                    )
+    // Create OkHttpClient with proxy support
+    val okHttpClient = remember(streamUrl, headers, proxyHost, proxyPort) {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+
+        // Apply headers
+        if (headers.isNotEmpty()) {
+            builder.addInterceptor { chain ->
+                val request = chain.request().newBuilder()
+                headers.forEach { (k, v) -> request.addHeader(k, v) }
+                chain.proceed(request.build())
+            }
+        }
+
+        // Proxy support
+        if (proxyHost.isNotBlank()) {
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, proxyPort))
+            builder.proxy(proxy)
+        }
+
+        builder.build()
+    }
+
+    // Custom DataSource.Factory using OkHttpClient with proxy
+    val dataSourceFactory = remember(okHttpClient, headers) {
+        object : DefaultHttpDataSource.Factory() {
+            override fun createDataSource(): HttpDataSource {
+                return DefaultHttpDataSource(
+                    "StreamLitePlayer",
+                    okHttpClient,
+                    null,
+                    DefaultHttpDataSource.DEFAULT_CONNECT_TIMEOUT_MILLIS,
+                    DefaultHttpDataSource.DEFAULT_READ_TIMEOUT_MILLIS,
+                    true
+                ).apply {
+                    if (headers.isNotEmpty()) {
+                        headers.forEach { (k, v) -> defaultRequestProperties.set(k, v) }
+                    }
                 }
             }
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        }
+    }
+
+    // ExoPlayer with retry logic
+    val exoPlayer = remember(streamUrl, dataSourceFactory, streamType, retryCount) {
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
         when (streamType) {
@@ -191,24 +237,33 @@ private fun FullscreenPlayerScreen(
         }
 
         ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
-                // Add listener to catch playback errors and report via Toast
                 addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
-                        val msg = "ভিডিও প্লে করতে সমস্যা হচ্ছে: ${error.errorCode} ${error.message ?: ""}"
-                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        val errorMsg = "ভিডিও প্লে করতে সমস্যা হচ্ছে: ${error.errorCode} ${error.message ?: ""}"
+                        Toast.makeText(context, errorMsg, Toast.LENGTH_LONG).show()
+                        errorMessage = errorMsg
                     }
 
-                    override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        // No-op; UI handled by controller
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_ENDED) {
+                            // Video finished
+                        }
                     }
                 })
                 setMediaItem(mediaItemBuilder.build())
                 prepare()
                 playWhenReady = true
             }
+    }
+
+    // Retry logic with LaunchedEffect
+    LaunchedEffect(retryCount, exoPlayer.playbackState) {
+        if (exoPlayer.playbackState == Player.STATE_ENDED || exoPlayer.playbackState == Player.STATE_IDLE) {
+            // Check for error after a delay
+        }
     }
 
     DisposableEffect(exoPlayer) {
@@ -245,7 +300,47 @@ private fun FullscreenPlayerScreen(
             }
         )
 
-        if (controlsVisible) {
+        // Error overlay with retry button
+        errorMessage?.let { msg ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.85f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Text(
+                        text = "প্লে করতে সমস্যা",
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = msg,
+                        color = Color.White.copy(alpha = 0.8f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    if (retryCount < maxRetries) {
+                        Button(onClick = {
+                            retryCount++
+                            exoPlayer.seekTo(0)
+                            exoPlayer.playWhenReady = true
+                        }) {
+                            Text("আবার চেষ্টা করুন (${retryCount}/${maxRetries})")
+                        }
+                    } else {
+                        TextButton(onClick = onBack) {
+                            Text("ফিরে যান")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (controlsVisible && errorMessage == null) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -321,6 +416,18 @@ private fun FullscreenPlayerScreen(
                             Icon(
                                 imageVector = Icons.Rounded.AspectRatio,
                                 contentDescription = "Aspect Ratio",
+                                tint = Color.White
+                            )
+                        }
+
+                        IconButton(onClick = {
+                            retryCount++
+                            exoPlayer.seekTo(0)
+                            exoPlayer.playWhenReady = true
+                        }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Retry",
                                 tint = Color.White
                             )
                         }
