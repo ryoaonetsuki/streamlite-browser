@@ -51,6 +51,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardType
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -445,7 +448,9 @@ fun BrowserScreen(
                     viewModel.goHome()
                 },
                 onOpenAdBlock = { viewModel.setShowAdBlockSheet(true) },
-                onOpenDownloads = { viewModel.setShowDownloadsSheet(true) }
+                onOpenDownloads = { viewModel.setShowDownloadsSheet(true) },
+                onOpenProxy = { viewModel.setShowProxySheet(true) },
+                proxyHost = uiState.proxyHost
             )
         }
     ) { innerPadding ->
@@ -533,6 +538,80 @@ fun BrowserScreen(
             onToggle = viewModel::toggleAdBlock,
             onSyncFilters = viewModel::syncAdBlockFilters
         )
+    }
+
+    if (uiState.showProxySheet) {
+        ProxySettingsSheet(
+            proxyHost = uiState.proxyHost,
+            proxyPort = uiState.proxyPort,
+            onDismiss = { viewModel.setShowProxySheet(false) },
+            onSave = { host, port ->
+                viewModel.setShowProxySheet(false)
+                viewModel.setProxySettings(host, port)
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProxySettingsSheet(
+    proxyHost: String,
+    proxyPort: Int,
+    onDismiss: () -> Unit,
+    onSave: (String, Int) -> Unit
+) {
+    var host by remember { mutableStateOf(proxyHost) }
+    var port by remember { mutableStateOf(proxyPort.toString()) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = "Proxy Settings",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = "ভিডিও প্লে করতে সমস্যা হলে প্রক্সি সার্ভার ব্যবহার করুন।",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            BasicTextField(
+                value = host,
+                onValueChange = { host = it },
+                label = { Text("Proxy Host (e.g. proxy.example.com)") },
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            BasicTextField(
+                value = port,
+                onValueChange = { port = it },
+                label = { Text("Proxy Port (e.g. 8080)") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+                Button(onClick = {
+                    val portNum = port.toIntOrNull() ?: 8080
+                    onSave(host, portNum)
+                }) {
+                    Text("Save")
+                }
+            }
+        }
     }
 }
 
@@ -767,7 +846,9 @@ private fun BrowserBottomBar(
     onForward: () -> Unit,
     onHome: () -> Unit,
     onOpenAdBlock: () -> Unit,
-    onOpenDownloads: () -> Unit
+    onOpenDownloads: () -> Unit,
+    onOpenProxy: () -> Unit,
+    proxyHost: String = ""
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -834,6 +915,25 @@ private fun BrowserBottomBar(
                     Icon(
                         imageVector = Icons.Rounded.Download,
                         contentDescription = "Downloads"
+                    )
+                }
+            }
+            IconButton(onClick = onOpenProxy) {
+                BadgedBox(
+                    badge = {
+                        if (proxyHost.isNotBlank()) {
+                            Badge { Text("P") }
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = "Proxy Settings",
+                        tint = if (proxyHost.isNotBlank()) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
             }

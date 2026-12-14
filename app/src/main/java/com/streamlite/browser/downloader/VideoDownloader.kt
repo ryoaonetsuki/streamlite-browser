@@ -23,6 +23,8 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URI
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -38,11 +40,28 @@ class VideoDownloader(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    // Proxy settings (can be set via setProxySettings)
+    private var proxyHost: String = ""
+    private var proxyPort: Int = 8080
+
+    private var client: OkHttpClient = buildClient()
+
+    private fun buildClient(): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .followRedirects(true)
+        if (proxyHost.isNotBlank()) {
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, proxyPort)))
+        }
+        return builder.build()
+    }
+
+    fun setProxySettings(host: String, port: Int) {
+        proxyHost = host
+        proxyPort = port
+        client = buildClient()
+    }
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
@@ -63,6 +82,9 @@ class VideoDownloader(private val context: Context) {
             statusDetail = "Preparing..."
         )
         _tasks.update { listOf(initialTask) + it }
+
+        // Rebuild client to ensure latest proxy settings are applied
+        client = buildClient()
 
         scope.launch {
             runDownload(initialTask, video.headers)

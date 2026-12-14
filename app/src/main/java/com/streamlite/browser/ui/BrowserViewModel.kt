@@ -47,6 +47,9 @@ data class BrowserUiState(
     val showDetectedSheet: Boolean = false,
     val showDownloadsSheet: Boolean = false,
     val showAdBlockSheet: Boolean = false,
+    val showProxySheet: Boolean = false,
+    val proxyHost: String = "",
+    val proxyPort: Int = 8080,
     val toastMessage: String? = null
 ) {
     val shouldShowOverlayButtons: Boolean
@@ -404,9 +407,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             url = video.url,
             title = video.title,
             headers = video.headers,
-            streamType = video.type
+            streamType = video.type,
+            proxyHost = _uiState.value.proxyHost,
+            proxyPort = _uiState.value.proxyPort
         )
         context.startActivity(intent)
+    }
+
+    fun setProxySettings(host: String, port: Int) {
+        _uiState.update { it.copy(proxyHost = host, proxyPort = port) }
+        downloader.setProxySettings(host, port)
+    }
+
+    fun setShowProxySheet(show: Boolean) {
+        _uiState.update { it.copy(showProxySheet = show) }
     }
 
     fun downloadVideo(video: DetectedVideo) {

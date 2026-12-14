@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.annotation.OptIn
@@ -49,6 +50,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -85,6 +87,8 @@ class VideoPlayerActivity : ComponentActivity() {
                 headersBundle.getString(key)?.let { value -> put(key, value) }
             }
         }
+        val proxyHost = intent.getStringExtra(PROXY_HOST).orEmpty()
+        val proxyPort = intent.getIntExtra(PROXY_PORT, 8080)
 
         if (streamUrl.isBlank()) {
             finish()
@@ -98,6 +102,8 @@ class VideoPlayerActivity : ComponentActivity() {
                     title = videoTitle,
                     streamType = streamType,
                     headers = headers,
+                    proxyHost = proxyHost,
+                    proxyPort = proxyPort,
                     onBack = { finish() }
                 )
             }
@@ -109,13 +115,17 @@ class VideoPlayerActivity : ComponentActivity() {
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_STREAM_TYPE = "extra_stream_type"
         private const val EXTRA_HEADERS = "extra_headers"
+        private const val PROXY_HOST = "proxy_host"
+        private const val PROXY_PORT = "proxy_port"
 
         fun createIntent(
             context: Context,
             url: String,
             title: String,
             headers: Map<String, String> = emptyMap(),
-            streamType: StreamType? = null
+            streamType: StreamType? = null,
+            proxyHost: String = "",
+            proxyPort: Int = 8080
         ): Intent {
             val bundle = Bundle().apply {
                 headers.forEach { (k, v) -> putString(k, v) }
@@ -125,6 +135,8 @@ class VideoPlayerActivity : ComponentActivity() {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_STREAM_TYPE, streamType?.name)
                 putExtra(EXTRA_HEADERS, bundle)
+                putExtra(PROXY_HOST, proxyHost)
+                putExtra(PROXY_PORT, proxyPort)
             }
         }
     }
@@ -137,6 +149,8 @@ private fun FullscreenPlayerScreen(
     title: String,
     streamType: StreamType?,
     headers: Map<String, String>,
+    proxyHost: String,
+    proxyPort: Int,
     onBack: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -146,12 +160,23 @@ private fun FullscreenPlayerScreen(
     var showSpeedMenu by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
 
-    val exoPlayer = remember(streamUrl) {
+    val exoPlayer = remember(streamUrl, headers, proxyHost, proxyPort) {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
+            .setAllowPositionMove(true)
             .apply {
+                // Apply all captured headers (Referer, Cookie, User-Agent, Origin, etc.)
                 if (headers.isNotEmpty()) {
                     setDefaultRequestProperties(headers)
+                }
+                // Proxy support: route traffic through configured HTTP proxy
+                if (proxyHost.isNotBlank()) {
+                    setDefaultRequestProperties(
+                        mapOf(
+                            "Proxy-Host" to proxyHost,
+                            "Proxy-Port" to proxyPort.toString()
+                        )
+                    )
                 }
             }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
@@ -169,6 +194,17 @@ private fun FullscreenPlayerScreen(
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
+                // Add listener to catch playback errors and report via Toast
+                addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) {
+                        val msg = "ভিডিও প্লে করতে সমস্যা হচ্ছে: ${error.errorCode} ${error.message ?: ""}"
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
+
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        // No-op; UI handled by controller
+                    }
+                })
                 setMediaItem(mediaItemBuilder.build())
                 prepare()
                 playWhenReady = true
