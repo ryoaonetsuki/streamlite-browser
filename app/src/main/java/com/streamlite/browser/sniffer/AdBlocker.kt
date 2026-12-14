@@ -170,13 +170,14 @@ object AdBlocker {
         if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!")) return null
 
         // Handle hosts-file syntax ("0.0.0.0 example.com" or "127.0.0.1 example.com")
-        val token = if (trimmed.startsWith("0.0.0.0") || trimmed.startsWith("127.0.0.1")) {
+        val rawToken: String? = if (trimmed.startsWith("0.0.0.0") || trimmed.startsWith("127.0.0.1")) {
             trimmed.split(Regex("\\s+")).getOrNull(1)
         } else if (trimmed.startsWith("||") && trimmed.endsWith("^")) {
             trimmed.removePrefix("||").removeSuffix("^")
         } else {
             trimmed.substringBefore('#').trim()
-        } ?: return null
+        }
+        val token = rawToken ?: return null
 
         val clean = token.lowercase()
         if (clean.isEmpty() ||
