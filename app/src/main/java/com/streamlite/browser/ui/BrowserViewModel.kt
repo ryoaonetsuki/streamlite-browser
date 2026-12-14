@@ -1,0 +1,342 @@
+package com.streamlite.browser.ui
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.streamlite.browser.downloader.VideoDownloader
+import com.streamlite.browser.model.DetectedVideo
+import com.streamlite.browser.model.DownloadTask
+import com.streamlite.browser.model.QuickBookmark
+import com.streamlite.browser.model.StreamType
+import com.streamlite.browser.player.VideoPlayerActivity
+import com.streamlite.browser.sniffer.AdBlocker
+import com.streamlite.browser.sniffer.VideoSniffer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.net.URLEncoder
+
+data class BrowserUiState(
+    val isHomeVisible: Boolean = true,
+    val currentUrl: String = "",
+    val addressBarText: String = "",
+    val pageTitle: String = "StreamLite",
+    val progress: Int = 0,
+    val isLoading: Boolean = false,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val adBlockEnabled: Boolean = true,
+    val blockedOnPageCount: Int = 0,
+    val totalBlockedCount: Int = 0,
+    val adBlockRuleCount: Int = 0,
+    val isUpdatingFilters: Boolean = false,
+    val isVideoPlaying: Boolean = false,
+    val overlayDismissedForCurrentPlay: Boolean = false,
+    val detectedVideos: List<DetectedVideo> = emptyList(),
+    val activeVideo: DetectedVideo? = null,
+    val showDetectedSheet: Boolean = false,
+    val showDownloadsSheet: Boolean = false,
+    val showAdBlockSheet: Boolean = false,
+    val toastMessage: String? = null
+) {
+    val shouldShowOverlayButtons: Boolean
+        get() = !isHomeVisible &&
+            !overlayDismissedForCurrentPlay &&
+            (isVideoPlaying && activeVideo != null)
+}
+
+class BrowserViewModel(application: Application) : AndroidViewModel(application) {
+
+    val downloader = VideoDownloader(application.applicationContext)
+    val downloadTasks: StateFlow<List<DownloadTask>> = downloader.tasks
+
+    private val _uiState = MutableStateFlow(BrowserUiState())
+    val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            AdBlocker.init(application.applicationContext)
+            _uiState.update { it.copy(adBlockRuleCount = AdBlocker.ruleCount()) }
+        }
+    }
+
+    val quickBookmarks = listOf(
+        QuickBookmark(
+            title = "Google",
+            subtitle = "Search any site",
+            url = "https://www.google.com"
+        ),
+        QuickBookmark(
+            title = "HLS.js Demo",
+            subtitle = "Open-source M3U8 test player",
+            url = "https://hlsjs.video-dev.org/demo/"
+        ),
+        QuickBookmark(
+            title = "Video.js Demo",
+            subtitle = "HTML5 MP4 & stream test",
+            url = "https://videojs.com/"
+        ),
+        QuickBookmark(
+            title = "Internet Archive",
+            subtitle = "Open-source & public domain videos",
+            url = "https://archive.org/details/movies"
+        )
+    )
+
+    fun normalizeUrl(rawInput: String): String {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return "https://www.google.com"
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return trimmed
+        }
+        if (!trimmed.contains(" ") && trimmed.contains(".")) {
+            return "https://$trimmed"
+        }
+        val encoded = URLEncoder.encode(trimmed, "UTF-8")
+        return "https://www.google.com/search?q=$encoded"
+    }
+
+    fun onAddressBarChanged(text: String) {
+        _uiState.update { it.copy(addressBarText = text) }
+    }
+
+    fun onNavigateRequested(rawInput: String): String {
+        val targetUrl = normalizeUrl(rawInput)
+        _uiState.update {
+            it.copy(
+                isHomeVisible = false,
+                currentUrl = targetUrl,
+                addressBarText = targetUrl,
+                blockedOnPageCount = 0,
+                isVideoPlaying = false,
+                overlayDismissedForCurrentPlay = false,
+                detectedVideos = emptyList(),
+                activeVideo = null
+            )
+        }
+        return targetUrl
+    }
+
+    fun goHome() {
+        _uiState.update {
+            it.copy(
+                isHomeVisible = true,
+                currentUrl = "",
+                addressBarText = "",
+                pageTitle = "StreamLite",
+                progress = 0,
+                isLoading = false,
+                blockedOnPageCount = 0,
+                isVideoPlaying = false,
+                overlayDismissedForCurrentPlay = false,
+                detectedVideos = emptyList(),
+                activeVideo = null
+            )
+        }
+    }
+
+    fun onPageStarted(url: String) {
+        _uiState.update { state ->
+            val hostChanged = runCatching {
+                Uri.parse(state.currentUrl).host != Uri.parse(url).host ||
+                    Uri.parse(state.currentUrl).path != Uri.parse(url).path
+            }.getOrDefault(true)
+
+            state.copy(
+                isHomeVisible = false,
+                currentUrl = url,
+                addressBarText = url,
+                isLoading = true,
+                blockedOnPageCount = if (hostChanged) 0 else state.blockedOnPageCount,
+                isVideoPlaying = if (hostChanged) false else state.isVideoPlaying,
+                overlayDismissedForCurrentPlay = if (hostChanged) false else state.overlayDismissedForCurrentPlay,
+                detectedVideos = if (hostChanged) emptyList() else state.detectedVideos,
+                activeVideo = if (hostChanged) null else state.activeVideo
+            )
+        }
+    }
+
+    fun onPageProgress(progress: Int) {
+        _uiState.update {
+            it.copy(
+                progress = progress,
+                isLoading = progress in 1..99
+            )
+        }
+    }
+
+    fun onPageTitle(title: String?) {
+        if (!title.isNullOrBlank()) {
+            _uiState.update { it.copy(pageTitle = title) }
+        }
+    }
+
+    fun onNavigationStateChanged(canGoBack: Boolean, canGoForward: Boolean) {
+        _uiState.update {
+            it.copy(canGoBack = canGoBack, canGoForward = canGoForward)
+        }
+    }
+
+    fun toggleAdBlock() {
+        _uiState.update { state ->
+            val next = !state.adBlockEnabled
+            state.copy(
+                adBlockEnabled = next,
+                toastMessage = if (next) "AdBlocker enabled" else "AdBlocker paused"
+            )
+        }
+    }
+
+    fun incrementBlockedCount() {
+        _uiState.update {
+            it.copy(
+                blockedOnPageCount = it.blockedOnPageCount + 1,
+                totalBlockedCount = it.totalBlockedCount + 1
+            )
+        }
+    }
+
+    fun setShowAdBlockSheet(show: Boolean) {
+        _uiState.update { it.copy(showAdBlockSheet = show) }
+    }
+
+    fun syncAdBlockFilters() {
+        if (_uiState.value.isUpdatingFilters) return
+        _uiState.update { it.copy(isUpdatingFilters = true) }
+        viewModelScope.launch {
+            val result = AdBlocker.updateFilterLists(getApplication())
+            _uiState.update { state ->
+                result.fold(
+                    onSuccess = { count ->
+                        state.copy(
+                            isUpdatingFilters = false,
+                            adBlockRuleCount = count,
+                            toastMessage = "Filter lists synced ($count domains)"
+                        )
+                    },
+                    onFailure = { err ->
+                        state.copy(
+                            isUpdatingFilters = false,
+                            toastMessage = "Sync failed: ${err.message ?: "Network error"}"
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    fun onStreamDetected(
+        url: String,
+        headers: Map<String, String>,
+        titleHint: String = "",
+        allowFallbackType: Boolean = false
+    ) {
+        val type = VideoSniffer.classifyStreamUrl(url)
+            ?: if (allowFallbackType && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
+                StreamType.OTHER
+            } else {
+                return
+            }
+        _uiState.update { state ->
+            val resolvedTitle = titleHint.ifBlank { state.pageTitle }.ifBlank { "Stream" }
+            val existingIndex = state.detectedVideos.indexOfFirst { it.url == url }
+            val newItem = DetectedVideo(
+                url = url,
+                title = resolvedTitle,
+                type = type,
+                headers = headers
+            )
+
+            val updatedList = if (existingIndex >= 0) {
+                state.detectedVideos.toMutableList().apply { set(existingIndex, newItem) }
+            } else {
+                listOf(newItem) + state.detectedVideos
+            }.distinctBy { it.url }
+
+            // Prioritize HLS > DASH > MP4 > others when choosing active stream
+            val best = updatedList.maxByOrNull { streamPriority(it.type) }
+            state.copy(
+                detectedVideos = updatedList,
+                activeVideo = best
+            )
+        }
+    }
+
+    fun onVideoPlayStateChanged(isPlaying: Boolean, srcUrl: String?, titleHint: String) {
+        if (!srcUrl.isNullOrBlank()) {
+            val state = _uiState.value
+            val fallbackHeaders = mapOf(
+                "Referer" to state.currentUrl
+            )
+            onStreamDetected(srcUrl, fallbackHeaders, titleHint, allowFallbackType = true)
+        }
+        _uiState.update { state ->
+            state.copy(
+                isVideoPlaying = isPlaying,
+                overlayDismissedForCurrentPlay = if (isPlaying) false else state.overlayDismissedForCurrentPlay
+            )
+        }
+    }
+
+    fun dismissOverlayForCurrentPlay() {
+        _uiState.update { it.copy(overlayDismissedForCurrentPlay = true) }
+    }
+
+    fun setShowDetectedSheet(show: Boolean) {
+        _uiState.update { it.copy(showDetectedSheet = show) }
+    }
+
+    fun setShowDownloadsSheet(show: Boolean) {
+        _uiState.update { it.copy(showDownloadsSheet = show) }
+    }
+
+    fun copyVideoUrl(context: Context, video: DetectedVideo) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Stream URL", video.url))
+        _uiState.update {
+            it.copy(toastMessage = "Stream link copied (${video.type.label})")
+        }
+    }
+
+    fun openFullscreenPlayer(context: Context, video: DetectedVideo) {
+        val intent = VideoPlayerActivity.createIntent(
+            context = context,
+            url = video.url,
+            title = video.title,
+            headers = video.headers
+        )
+        context.startActivity(intent)
+    }
+
+    fun downloadVideo(video: DetectedVideo) {
+        downloader.enqueue(video)
+        _uiState.update {
+            it.copy(toastMessage = "Downloading ${video.type.label}...")
+        }
+    }
+
+    fun clearCompletedDownloads() {
+        downloader.clearCompleted()
+    }
+
+    fun consumeToast() {
+        _uiState.update { it.copy(toastMessage = null) }
+    }
+
+    private fun streamPriority(type: StreamType): Int = when (type) {
+        StreamType.HLS -> 4
+        StreamType.DASH -> 3
+        StreamType.MP4 -> 2
+        StreamType.WEBM -> 1
+        StreamType.OTHER -> 0
+    }
+}

@@ -1,0 +1,271 @@
+package com.streamlite.browser.sniffer
+
+import android.content.Context
+import android.net.Uri
+import android.webkit.WebResourceResponse
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * uBlock-inspired multi-layer Ad & Tracker Blocker:
+ * 1) O(1) domain & parent-domain lookup (bundled offline list + optional online synced hosts/filter lists).
+ * 2) URL path & VAST/IMA video-ad pattern blocking.
+ * 3) Cosmetic CSS injection + anti-popunder / anti-clickjack scriptlet for WebView pages.
+ */
+object AdBlocker {
+
+    private val blockedDomainsRef = AtomicReference<Set<String>>(emptySet())
+    private const val CUSTOM_LIST_FILE = "adblock_synced_domains.txt"
+
+    private val fallbackVideoAdPatterns = listOf(
+        "/pagead/",
+        "/doubleclick/",
+        "/adservice/",
+        "/adserver",
+        "/vast.",
+        "/vast?",
+        "vast_tag",
+        "/vmap.",
+        "/vmap?",
+        "imasdk.googleapis.com",
+        "googima",
+        "/prebid",
+        "/popunder",
+        "/pop.js",
+        "/ads.js",
+        "/adframe",
+        "/banner_ad",
+        "/outstream"
+    )
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    // Lightweight, reliable community filter lists (Peter Lowe's Ad & Tracking list + StevenBlack hosts)
+    private val filterListSources = listOf(
+        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext",
+        "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+    )
+
+    fun init(context: Context) {
+        if (blockedDomainsRef.get().isNotEmpty()) return
+        val combined = HashSet<String>(4096)
+
+        runCatching {
+            context.assets.open("adblock_domains.txt").bufferedReader().useLines { lines ->
+                lines.forEach { parseHostLine(it)?.let(combined::add) }
+            }
+        }
+
+        val customFile = File(context.filesDir, CUSTOM_LIST_FILE)
+        if (customFile.exists()) {
+            runCatching {
+                customFile.bufferedReader().useLines { lines ->
+                    lines.forEach { parseHostLine(it)?.let(combined::add) }
+                }
+            }
+        }
+
+        blockedDomainsRef.set(combined)
+    }
+
+    fun ruleCount(): Int = blockedDomainsRef.get().size
+
+    /**
+     * Downloads fresh uBlock-compatible domain lists (Peter Lowe + StevenBlack) into local storage
+     * and reloads the in-memory filter set.
+     */
+    suspend fun updateFilterLists(context: Context): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val freshDomains = HashSet<String>(100_000)
+
+            // Keep bundled baseline first
+            context.assets.open("adblock_domains.txt").bufferedReader().useLines { lines ->
+                lines.forEach { parseHostLine(it)?.let(freshDomains::add) }
+            }
+
+            var fetchedAny = false
+            for (url in filterListSources) {
+                runCatching {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "StreamLiteBrowser/1.0")
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            resp.body?.charStream()?.buffered()?.useLines { lines ->
+                                lines.forEach { parseHostLine(it)?.let(freshDomains::add) }
+                            }
+                            fetchedAny = true
+                        }
+                    }
+                }
+            }
+
+            if (!fetchedAny) {
+                throw IllegalStateException("Could not reach filter list servers")
+            }
+
+            val customFile = File(context.filesDir, CUSTOM_LIST_FILE)
+            customFile.bufferedWriter().use { writer ->
+                freshDomains.forEach { domain ->
+                    writer.write(domain)
+                    writer.newLine()
+                }
+            }
+
+            blockedDomainsRef.set(freshDomains)
+            freshDomains.size
+        }
+    }
+
+    fun isBlocked(url: String, pageUrl: String = ""): Boolean {
+        if (url.isBlank() || url.startsWith("data:", true) || url.startsWith("blob:", true)) {
+            return false
+        }
+
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        val pageHost = runCatching { Uri.parse(pageUrl).host?.lowercase() }.getOrNull()
+
+        // Never accidentally block first-party media/document host unless it's explicitly an ad domain
+        val domains = blockedDomainsRef.get()
+        if (isHostInSet(host, domains)) {
+            return true
+        }
+
+        // Check URL path/query signatures for third-party VAST/banner ad scripts
+        if (pageHost == null || (host != pageHost && !host.endsWith(".$pageHost"))) {
+            val lowerUrl = url.lowercase()
+            if (fallbackVideoAdPatterns.any { lowerUrl.contains(it) }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private fun isHostInSet(host: String, domains: Set<String>): Boolean {
+        if (domains.isEmpty()) return false
+        var current: String = host
+        while (true) {
+            if (domains.contains(current)) return true
+            val dotIndex = current.indexOf('.')
+            if (dotIndex < 0 || dotIndex == current.lastIndex) break
+            current = current.substring(dotIndex + 1)
+        }
+        return false
+    }
+
+    private fun parseHostLine(rawLine: String): String? {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!")) return null
+
+        // Handle hosts-file syntax ("0.0.0.0 example.com" or "127.0.0.1 example.com")
+        val token = if (trimmed.startsWith("0.0.0.0") || trimmed.startsWith("127.0.0.1")) {
+            trimmed.split(Regex("\\s+")).getOrNull(1)
+        } else if (trimmed.startsWith("||") && trimmed.endsWith("^")) {
+            trimmed.removePrefix("||").removeSuffix("^")
+        } else {
+            trimmed.substringBefore('#').trim()
+        } ?: return null
+
+        val clean = token.lowercase()
+        if (clean.isEmpty() ||
+            clean == "localhost" ||
+            clean == "localhost.localdomain" ||
+            clean == "local" ||
+            clean.contains("/") ||
+            clean.contains("*") ||
+            !clean.contains(".")
+        ) {
+            return null
+        }
+        return clean
+    }
+
+    fun emptyResponse(): WebResourceResponse =
+        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+
+    /**
+     * uBlock-style cosmetic filtering & scriptlets:
+     * - Hides ad slots, banners, sticky footers, and video overlay ad containers.
+     * - Blocks background window.open() popunders.
+     * - Neutralizes transparent click-hijack overlays placed above <video> elements.
+     */
+    val COSMETIC_AND_POPUP_BLOCK_JS: String = """
+        (function() {
+            if (window.__streamLiteAdBlockInstalled) return;
+            window.__streamLiteAdBlockInstalled = true;
+
+            // 1. Block unsolicited popups / popunders
+            var origOpen = window.open;
+            window.open = function(url) {
+                try {
+                    if (typeof url === 'string' && (url.indexOf('http') === 0 || url === 'about:blank')) {
+                        return null;
+                    }
+                } catch (e) {}
+                return origOpen ? origOpen.apply(this, arguments) : null;
+            };
+
+            // 2. Inject uBlock-style cosmetic hiding rules
+            var css = [
+                'ins.adsbygoogle',
+                '[id^="div-gpt-ad"]',
+                '[id*="google_ads_iframe"]',
+                '[class*="adsbygoogle"]',
+                '[data-ad-slot]',
+                '[data-ad-client]',
+                '.ad-banner',
+                '.ad-container',
+                '.ad-wrapper',
+                '.ads-wrapper',
+                '.sponsored-content',
+                '.video-ads',
+                '.ytp-ad-module',
+                '.ytp-ad-overlay-container',
+                '.jw-ads',
+                '.vjs-ad-playing .vjs-ad-control-bar',
+                '.vast-blocker',
+                'iframe[src*="doubleclick.net"]',
+                'iframe[src*="googlesyndication.com"]',
+                'iframe[src*="adsterra"]',
+                'iframe[src*="exoclick"]',
+                'iframe[src*="popads"]'
+            ].join(', ') + ' { display: none !important; visibility: hidden !important; height: 0 !important; min-height: 0 !important; pointer-events: none !important; }';
+
+            var style = document.createElement('style');
+            style.type = 'text/css';
+            style.textContent = css;
+            (document.head || document.documentElement).appendChild(style);
+
+            // 3. Defuse transparent click-jacking overlays directly on top of <video> tags
+            function cleanVideoOverlays() {
+                document.querySelectorAll('video').forEach(function(video) {
+                    var parent = video.parentElement;
+                    if (!parent) return;
+                    parent.querySelectorAll('a[target="_blank"], div[onclick]').forEach(function(el) {
+                        var rect = el.getBoundingClientRect();
+                        var vRect = video.getBoundingClientRect();
+                        if (rect.width >= vRect.width * 0.6 && rect.height >= vRect.height * 0.6 && el.innerText.trim() === '') {
+                            el.style.display = 'none';
+                            el.style.pointerEvents = 'none';
+                        }
+                    });
+                });
+            }
+
+            cleanVideoOverlays();
+            setTimeout(cleanVideoOverlays, 1500);
+        })();
+    """.trimIndent()
+}
