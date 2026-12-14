@@ -476,7 +476,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
             val request = okhttp3.Request.Builder()
                 .url(url)
-                .headers(okhttp3.Headers.of(headers))
+                .headers(okhttp3.Headers.Builder().let { b -> headers.forEach { (k, v) -> b.add(k, v) }; b.build() })
                 .build()
 
             client.newCall(request).execute().use { response ->
