@@ -163,7 +163,6 @@ private fun FullscreenPlayerScreen(
     val exoPlayer = remember(streamUrl, headers, proxyHost, proxyPort) {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setAllowPositionMove(true)
             .apply {
                 // Apply all captured headers (Referer, Cookie, User-Agent, Origin, etc.)
                 if (headers.isNotEmpty()) {
