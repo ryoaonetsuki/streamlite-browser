@@ -13,6 +13,7 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -58,10 +59,8 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -177,50 +176,19 @@ private fun FullscreenPlayerScreen(
     var retryCount by remember { mutableIntStateOf(0) }
     val maxRetries = 3
 
-    // Create OkHttpClient with proxy support
-    val okHttpClient = remember(streamUrl, headers, proxyHost, proxyPort) {
-        val builder = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-
-        // Apply headers
+    // Set up DataSource factory with headers and proxy
+    val dataSourceFactory = remember(streamUrl, headers, proxyHost, proxyPort) {
+        val factory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
         if (headers.isNotEmpty()) {
-            builder.addInterceptor { chain ->
-                val request = chain.request().newBuilder()
-                headers.forEach { (k, v) -> request.addHeader(k, v) }
-                chain.proceed(request.build())
-            }
+            factory.setDefaultRequestProperties(headers)
         }
-
-        // Proxy support
+        // System-level proxy for Java networking
         if (proxyHost.isNotBlank()) {
-            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, proxyPort))
-            builder.proxy(proxy)
+            System.setProperty("http.proxyHost", proxyHost)
+            System.setProperty("http.proxyPort", proxyPort.toString())
         }
-
-        builder.build()
-    }
-
-    // Custom DataSource.Factory using OkHttpClient with proxy
-    val dataSourceFactory = remember(okHttpClient, headers) {
-        object : DefaultHttpDataSource.Factory() {
-            override fun createDataSource(): HttpDataSource {
-                return DefaultHttpDataSource(
-                    "StreamLitePlayer",
-                    okHttpClient,
-                    null,
-                    DefaultHttpDataSource.DEFAULT_CONNECT_TIMEOUT_MILLIS,
-                    DefaultHttpDataSource.DEFAULT_READ_TIMEOUT_MILLIS,
-                    true
-                ).apply {
-                    if (headers.isNotEmpty()) {
-                        headers.forEach { (k, v) -> defaultRequestProperties.set(k, v) }
-                    }
-                }
-            }
-        }
+        factory
     }
 
     // ExoPlayer with retry logic
