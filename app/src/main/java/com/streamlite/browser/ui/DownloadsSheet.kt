@@ -97,7 +97,11 @@ fun DetectedStreamsSheet(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = video.type.label,
+                                        text = buildString {
+                                            append(video.type.label)
+                                            if (video.isMasterPlaylist) append(" • Master")
+                                            if (video.isLikelyAd) append(" • Short/Ad")
+                                        },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.primary
                                     )

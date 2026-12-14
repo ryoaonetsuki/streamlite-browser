@@ -31,17 +31,26 @@ object AdBlocker {
         "/vast.",
         "/vast?",
         "vast_tag",
+        "vasttag",
         "/vmap.",
         "/vmap?",
         "imasdk.googleapis.com",
         "googima",
         "/prebid",
+        "/preroll",
+        "/midroll",
         "/popunder",
         "/pop.js",
         "/ads.js",
         "/adframe",
         "/banner_ad",
-        "/outstream"
+        "/outstream",
+        "adsco.re",
+        "acscdn",
+        "al5sm",
+        "onclick",
+        "popads",
+        "popcash"
     )
 
     private val httpClient = OkHttpClient.Builder()
@@ -197,29 +206,32 @@ object AdBlocker {
         WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
     /**
-     * uBlock-style cosmetic filtering & scriptlets:
-     * - Hides ad slots, banners, sticky footers, and video overlay ad containers.
+     * uBlock-style cosmetic filtering & scriptlets designed to run at document-start
+     * across BOTH the main frame and nested cross-origin iframes:
      * - Blocks background window.open() popunders.
-     * - Neutralizes transparent click-hijack overlays placed above <video> elements.
+     * - Injects cosmetic CSS hiding ad slots, banners, and video ad overlays.
+     * - Neutralizes transparent click-hijack overlays and floating bonus/promo ad boxes inside players.
      */
     val COSMETIC_AND_POPUP_BLOCK_JS: String = """
         (function() {
             if (window.__streamLiteAdBlockInstalled) return;
             window.__streamLiteAdBlockInstalled = true;
 
-            // 1. Block unsolicited popups / popunders
-            var origOpen = window.open;
-            window.open = function(url) {
-                try {
-                    if (typeof url === 'string' && (url.indexOf('http') === 0 || url === 'about:blank')) {
-                        return null;
-                    }
-                } catch (e) {}
-                return origOpen ? origOpen.apply(this, arguments) : null;
-            };
+            // 1. Block unsolicited popups / popunders immediately at document-start
+            try {
+                var origOpen = window.open;
+                window.open = function(url) {
+                    try {
+                        if (!url || (typeof url === 'string' && (url.indexOf('http') === 0 || url === 'about:blank'))) {
+                            return null;
+                        }
+                    } catch (e) {}
+                    return origOpen ? origOpen.apply(this, arguments) : null;
+                };
+            } catch (e) {}
 
-            // 2. Inject uBlock-style cosmetic hiding rules
-            var css = [
+            // 2. Inject uBlock-style cosmetic hiding CSS once DOM root exists
+            var cssText = [
                 'ins.adsbygoogle',
                 '[id^="div-gpt-ad"]',
                 '[id*="google_ads_iframe"]',
@@ -241,32 +253,109 @@ object AdBlocker {
                 'iframe[src*="googlesyndication.com"]',
                 'iframe[src*="adsterra"]',
                 'iframe[src*="exoclick"]',
-                'iframe[src*="popads"]'
+                'iframe[src*="popads"]',
+                'iframe[src*="acscdn"]',
+                'iframe[src*="hilltopads"]',
+                'iframe[src*="tsyndicate"]'
             ].join(', ') + ' { display: none !important; visibility: hidden !important; height: 0 !important; min-height: 0 !important; pointer-events: none !important; }';
 
-            var style = document.createElement('style');
-            style.type = 'text/css';
-            style.textContent = css;
-            (document.head || document.documentElement).appendChild(style);
-
-            // 3. Defuse transparent click-jacking overlays directly on top of <video> tags
-            function cleanVideoOverlays() {
-                document.querySelectorAll('video').forEach(function(video) {
-                    var parent = video.parentElement;
-                    if (!parent) return;
-                    parent.querySelectorAll('a[target="_blank"], div[onclick]').forEach(function(el) {
-                        var rect = el.getBoundingClientRect();
-                        var vRect = video.getBoundingClientRect();
-                        if (rect.width >= vRect.width * 0.6 && rect.height >= vRect.height * 0.6 && el.innerText.trim() === '') {
-                            el.style.display = 'none';
-                            el.style.pointerEvents = 'none';
-                        }
-                    });
-                });
+            function injectStyle() {
+                if (document.getElementById('__streamlite_adblock_css')) return;
+                var target = document.head || document.documentElement;
+                if (!target) return;
+                var style = document.createElement('style');
+                style.id = '__streamlite_adblock_css';
+                style.type = 'text/css';
+                style.textContent = cssText;
+                target.appendChild(style);
             }
 
-            cleanVideoOverlays();
-            setTimeout(cleanVideoOverlays, 1500);
+            // 3. Defuse transparent click-jacking overlays & floating promo/bonus ad boxes inside players
+            var adKeywords = [
+                'get bonus',
+                'claim your bonus',
+                'hurry up',
+                'before time runs out',
+                '1xbet',
+                'melbet',
+                'mostbet',
+                'bet now',
+                'casino',
+                'spin and win',
+                'claim prize'
+            ];
+
+            function isSafePlayerElement(el) {
+                if (!el) return true;
+                var tag = (el.tagName || '').toUpperCase();
+                if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'SOURCE') return true;
+                if (el.querySelector && el.querySelector('video')) return true;
+                var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                if (cls.indexOf('control') !== -1 || cls.indexOf('vjs-') !== -1 || cls.indexOf('jw-') !== -1 || cls.indexOf('plyr') !== -1) {
+                    // Only allow actual player controls, not jw-ads
+                    if (cls.indexOf('ad') === -1) return true;
+                }
+                return false;
+            }
+
+            function cleanPlayerOverlays() {
+                try {
+                    injectStyle();
+
+                    // Remove transparent click-hijack anchors/divs directly over <video>
+                    document.querySelectorAll('video').forEach(function(video) {
+                        var parent = video.parentElement;
+                        if (!parent) return;
+                        parent.querySelectorAll('a[target="_blank"], div[onclick]').forEach(function(el) {
+                            var rect = el.getBoundingClientRect();
+                            var vRect = video.getBoundingClientRect();
+                            if (vRect.width > 0 && rect.width >= vRect.width * 0.5 && rect.height >= vRect.height * 0.5 && el.innerText.trim() === '') {
+                                el.style.setProperty('display', 'none', 'important');
+                                el.style.setProperty('pointer-events', 'none', 'important');
+                            }
+                        });
+                    });
+
+                    // Hide floating fixed/absolute promo/bonus ad popups inside embed players
+                    var candidates = document.querySelectorAll('div, section, aside, a');
+                    for (var i = 0; i < candidates.length; i++) {
+                        var el = candidates[i];
+                        if (isSafePlayerElement(el)) continue;
+                        var style = window.getComputedStyle(el);
+                        if (style.position !== 'fixed' && style.position !== 'absolute') continue;
+                        var z = parseInt(style.zIndex, 10);
+                        if (isNaN(z) && style.position !== 'fixed') continue;
+                        var text = (el.innerText || '').toLowerCase().trim();
+                        if (text.length > 0 && text.length < 240) {
+                            for (var k = 0; k < adKeywords.length; k++) {
+                                if (text.indexOf(adKeywords[k]) !== -1) {
+                                    el.style.setProperty('display', 'none', 'important');
+                                    el.style.setProperty('visibility', 'hidden', 'important');
+                                    el.style.setProperty('pointer-events', 'none', 'important');
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', cleanPlayerOverlays);
+            } else {
+                cleanPlayerOverlays();
+            }
+
+            var obs = new MutationObserver(function() {
+                cleanPlayerOverlays();
+            });
+            var startObs = function() {
+                if (document.documentElement) {
+                    obs.observe(document.documentElement, { childList: true, subtree: true });
+                }
+            };
+            startObs();
+            setInterval(cleanPlayerOverlays, 1500);
         })();
     """.trimIndent()
 }

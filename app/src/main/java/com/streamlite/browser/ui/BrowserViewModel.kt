@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.streamlite.browser.downloader.VideoDownloader
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.net.URLEncoder
 
 data class BrowserUiState(
@@ -38,6 +40,7 @@ data class BrowserUiState(
     val adBlockRuleCount: Int = 0,
     val isUpdatingFilters: Boolean = false,
     val isVideoPlaying: Boolean = false,
+    val hasVideoPlayedOnPage: Boolean = false,
     val overlayDismissedForCurrentPlay: Boolean = false,
     val detectedVideos: List<DetectedVideo> = emptyList(),
     val activeVideo: DetectedVideo? = null,
@@ -49,7 +52,8 @@ data class BrowserUiState(
     val shouldShowOverlayButtons: Boolean
         get() = !isHomeVisible &&
             !overlayDismissedForCurrentPlay &&
-            (isVideoPlaying && activeVideo != null)
+            (isVideoPlaying || hasVideoPlayedOnPage) &&
+            activeVideo != null
 }
 
 class BrowserViewModel(application: Application) : AndroidViewModel(application) {
@@ -118,6 +122,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 addressBarText = targetUrl,
                 blockedOnPageCount = 0,
                 isVideoPlaying = false,
+                hasVideoPlayedOnPage = false,
                 overlayDismissedForCurrentPlay = false,
                 detectedVideos = emptyList(),
                 activeVideo = null
@@ -137,6 +142,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 isLoading = false,
                 blockedOnPageCount = 0,
                 isVideoPlaying = false,
+                hasVideoPlayedOnPage = false,
                 overlayDismissedForCurrentPlay = false,
                 detectedVideos = emptyList(),
                 activeVideo = null
@@ -158,6 +164,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 isLoading = true,
                 blockedOnPageCount = if (hostChanged) 0 else state.blockedOnPageCount,
                 isVideoPlaying = if (hostChanged) false else state.isVideoPlaying,
+                hasVideoPlayedOnPage = if (hostChanged) false else state.hasVideoPlayedOnPage,
                 overlayDismissedForCurrentPlay = if (hostChanged) false else state.overlayDismissedForCurrentPlay,
                 detectedVideos = if (hostChanged) emptyList() else state.detectedVideos,
                 activeVideo = if (hostChanged) null else state.activeVideo
@@ -234,36 +241,98 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun handleWebMessage(rawJson: String, userAgent: String) {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
+        val event = obj.optString("event")
+        val pageUrl = _uiState.value.currentUrl
+        val referer = obj.optString("referer").ifBlank { pageUrl }
+        val cookie = if (referer.isNotBlank()) {
+            runCatching { CookieManager.getInstance().getCookie(referer) }.getOrNull()
+        } else null
+        val headers = VideoSniffer.sanitizeHeaders(null, referer, userAgent, cookie)
+
+        when (event) {
+            "stream" -> {
+                val url = obj.optString("url")
+                val title = obj.optString("title")
+                val typeHint = obj.optString("streamType")
+                val isMaster = obj.optBoolean("isMaster", false)
+                val explicitType = parseStreamTypeHint(typeHint)
+                onStreamDetected(
+                    url = url,
+                    headers = headers,
+                    titleHint = title,
+                    explicitType = explicitType,
+                    isMasterPlaylist = isMaster
+                )
+            }
+            "playState" -> {
+                val isPlaying = obj.optBoolean("isPlaying", false)
+                val src = obj.optString("src")
+                val title = obj.optString("title")
+                val duration = obj.optDouble("duration", -1.0)
+                onVideoPlayStateChanged(
+                    isPlaying = isPlaying,
+                    srcUrl = src,
+                    titleHint = title,
+                    durationSeconds = duration,
+                    referer = referer,
+                    userAgent = userAgent
+                )
+            }
+        }
+    }
+
+    private fun parseStreamTypeHint(hint: String): StreamType? = when (hint.uppercase()) {
+        "HLS" -> StreamType.HLS
+        "DASH" -> StreamType.DASH
+        "MP4" -> StreamType.MP4
+        "WEBM" -> StreamType.WEBM
+        "OTHER" -> StreamType.OTHER
+        else -> null
+    }
+
     fun onStreamDetected(
         url: String,
         headers: Map<String, String>,
         titleHint: String = "",
-        allowFallbackType: Boolean = false
+        allowFallbackType: Boolean = false,
+        explicitType: StreamType? = null,
+        isMasterPlaylist: Boolean = false,
+        isLikelyAd: Boolean = false
     ) {
-        val type = VideoSniffer.classifyStreamUrl(url)
+        if (url.isBlank() || url.startsWith("blob:", true) || url.startsWith("data:", true)) return
+        val currentPageUrl = _uiState.value.currentUrl
+        if (_uiState.value.adBlockEnabled && AdBlocker.isBlocked(url, currentPageUrl)) {
+            return
+        }
+
+        val type = explicitType
+            ?: VideoSniffer.classifyStreamUrl(url)
             ?: if (allowFallbackType && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
                 StreamType.OTHER
             } else {
                 return
             }
+
         _uiState.update { state ->
             val resolvedTitle = titleHint.ifBlank { state.pageTitle }.ifBlank { "Stream" }
-            val existingIndex = state.detectedVideos.indexOfFirst { it.url == url }
+            val existing = state.detectedVideos.firstOrNull { it.url == url }
             val newItem = DetectedVideo(
                 url = url,
                 title = resolvedTitle,
                 type = type,
-                headers = headers
+                headers = headers,
+                isMasterPlaylist = isMasterPlaylist || (existing?.isMasterPlaylist == true),
+                isLikelyAd = isLikelyAd && (existing?.isLikelyAd != false)
             )
 
-            val updatedList = if (existingIndex >= 0) {
-                state.detectedVideos.toMutableList().apply { set(existingIndex, newItem) }
-            } else {
-                listOf(newItem) + state.detectedVideos
-            }.distinctBy { it.url }
+            val updatedList = state.detectedVideos
+                .filterNot { it.url == url }
+                .let { listOf(newItem) + it }
+                .sortedByDescending { streamPriority(it) }
 
-            // Prioritize HLS > DASH > MP4 > others when choosing active stream
-            val best = updatedList.maxByOrNull { streamPriority(it.type) }
+            val best = updatedList.firstOrNull()
             state.copy(
                 detectedVideos = updatedList,
                 activeVideo = best
@@ -271,17 +340,39 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun onVideoPlayStateChanged(isPlaying: Boolean, srcUrl: String?, titleHint: String) {
+    fun onVideoPlayStateChanged(
+        isPlaying: Boolean,
+        srcUrl: String?,
+        titleHint: String,
+        durationSeconds: Double = -1.0,
+        referer: String = "",
+        userAgent: String = ""
+    ) {
+        val isShortAdClip = durationSeconds > 0.0 && durationSeconds < 25.0
         if (!srcUrl.isNullOrBlank()) {
             val state = _uiState.value
-            val fallbackHeaders = mapOf(
-                "Referer" to state.currentUrl
+            val effectiveReferer = referer.ifBlank { state.currentUrl }
+            val cookie = if (effectiveReferer.isNotBlank()) {
+                runCatching { CookieManager.getInstance().getCookie(effectiveReferer) }.getOrNull()
+            } else null
+            val fallbackHeaders = VideoSniffer.sanitizeHeaders(
+                requestHeaders = null,
+                pageUrl = effectiveReferer,
+                userAgent = userAgent.ifBlank { "Mozilla/5.0" },
+                cookie = cookie
             )
-            onStreamDetected(srcUrl, fallbackHeaders, titleHint, allowFallbackType = true)
+            onStreamDetected(
+                url = srcUrl,
+                headers = fallbackHeaders,
+                titleHint = titleHint,
+                allowFallbackType = true,
+                isLikelyAd = isShortAdClip
+            )
         }
         _uiState.update { state ->
             state.copy(
                 isVideoPlaying = isPlaying,
+                hasVideoPlayedOnPage = state.hasVideoPlayedOnPage || isPlaying,
                 overlayDismissedForCurrentPlay = if (isPlaying) false else state.overlayDismissedForCurrentPlay
             )
         }
@@ -312,7 +403,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             context = context,
             url = video.url,
             title = video.title,
-            headers = video.headers
+            headers = video.headers,
+            streamType = video.type
         )
         context.startActivity(intent)
     }
@@ -332,11 +424,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(toastMessage = null) }
     }
 
-    private fun streamPriority(type: StreamType): Int = when (type) {
-        StreamType.HLS -> 4
-        StreamType.DASH -> 3
-        StreamType.MP4 -> 2
-        StreamType.WEBM -> 1
-        StreamType.OTHER -> 0
+    private fun streamPriority(video: DetectedVideo): Int {
+        if (video.isLikelyAd) return -10
+        val base = when (video.type) {
+            StreamType.HLS -> 40
+            StreamType.DASH -> 30
+            StreamType.MP4 -> 20
+            StreamType.WEBM -> 10
+            StreamType.OTHER -> 5
+        }
+        return base + if (video.isMasterPlaylist) 15 else 0
     }
 }

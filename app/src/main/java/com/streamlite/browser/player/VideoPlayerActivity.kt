@@ -47,6 +47,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -55,6 +56,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.streamlite.browser.model.StreamType
 import com.streamlite.browser.ui.theme.StreamLiteTheme
 
 /**
@@ -75,6 +77,8 @@ class VideoPlayerActivity : ComponentActivity() {
 
         val streamUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
         val videoTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "StreamLite Player" }
+        val streamTypeName = intent.getStringExtra(EXTRA_STREAM_TYPE)
+        val streamType = streamTypeName?.let { runCatching { StreamType.valueOf(it) }.getOrNull() }
         val headersBundle = intent.getBundleExtra(EXTRA_HEADERS)
         val headers = buildMap {
             headersBundle?.keySet()?.forEach { key ->
@@ -92,6 +96,7 @@ class VideoPlayerActivity : ComponentActivity() {
                 FullscreenPlayerScreen(
                     streamUrl = streamUrl,
                     title = videoTitle,
+                    streamType = streamType,
                     headers = headers,
                     onBack = { finish() }
                 )
@@ -102,13 +107,15 @@ class VideoPlayerActivity : ComponentActivity() {
     companion object {
         private const val EXTRA_URL = "extra_url"
         private const val EXTRA_TITLE = "extra_title"
+        private const val EXTRA_STREAM_TYPE = "extra_stream_type"
         private const val EXTRA_HEADERS = "extra_headers"
 
         fun createIntent(
             context: Context,
             url: String,
             title: String,
-            headers: Map<String, String> = emptyMap()
+            headers: Map<String, String> = emptyMap(),
+            streamType: StreamType? = null
         ): Intent {
             val bundle = Bundle().apply {
                 headers.forEach { (k, v) -> putString(k, v) }
@@ -116,6 +123,7 @@ class VideoPlayerActivity : ComponentActivity() {
             return Intent(context, VideoPlayerActivity::class.java).apply {
                 putExtra(EXTRA_URL, url)
                 putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_STREAM_TYPE, streamType?.name)
                 putExtra(EXTRA_HEADERS, bundle)
             }
         }
@@ -127,6 +135,7 @@ class VideoPlayerActivity : ComponentActivity() {
 private fun FullscreenPlayerScreen(
     streamUrl: String,
     title: String,
+    streamType: StreamType?,
     headers: Map<String, String>,
     onBack: () -> Unit
 ) {
@@ -147,11 +156,20 @@ private fun FullscreenPlayerScreen(
             }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
+        val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
+        when (streamType) {
+            StreamType.HLS -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            StreamType.DASH -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+            StreamType.MP4 -> mediaItemBuilder.setMimeType(MimeTypes.VIDEO_MP4)
+            StreamType.WEBM -> mediaItemBuilder.setMimeType(MimeTypes.VIDEO_WEBM)
+            else -> {}
+        }
+
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
-                setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
+                setMediaItem(mediaItemBuilder.build())
                 prepare()
                 playWhenReady = true
             }

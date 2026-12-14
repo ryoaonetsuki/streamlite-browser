@@ -16,6 +16,11 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import java.util.concurrent.CopyOnWriteArraySet
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -145,28 +150,94 @@ fun BrowserScreen(
     }
 
     val userAgent = remember { webView.settings.userAgentString.orEmpty() }
+    val frameReplyProxies = remember { CopyOnWriteArraySet<JavaScriptReplyProxy>() }
+
+    fun pauseAllVideosInFrames() {
+        frameReplyProxies.forEach { proxy ->
+            runCatching { proxy.postMessage("pause_videos") }
+        }
+        webView.evaluateJavascript(
+            "document.querySelectorAll('video').forEach(function(v){ try{ v.pause(); }catch(e){} });",
+            null
+        )
+    }
 
     DisposableEffect(webView) {
+        var adBlockScriptHandler: ScriptHandler? = null
+
         val bridge = object {
             @JavascriptInterface
-            fun onStreamDiscovered(url: String, title: String) {
+            fun onStreamDiscovered(url: String, title: String, streamType: String, isMaster: Boolean) {
                 mainHandler.post {
                     val pageUrl = viewModel.uiState.value.currentUrl
-                    val cookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+                    val cookie = if (pageUrl.isNotBlank()) {
+                        runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+                    } else null
                     val headers = VideoSniffer.sanitizeHeaders(null, pageUrl, userAgent, cookie)
-                    viewModel.onStreamDetected(url, headers, title)
+                    val explicit = when (streamType.uppercase()) {
+                        "HLS" -> com.streamlite.browser.model.StreamType.HLS
+                        "DASH" -> com.streamlite.browser.model.StreamType.DASH
+                        "MP4" -> com.streamlite.browser.model.StreamType.MP4
+                        "WEBM" -> com.streamlite.browser.model.StreamType.WEBM
+                        "OTHER" -> com.streamlite.browser.model.StreamType.OTHER
+                        else -> null
+                    }
+                    viewModel.onStreamDetected(
+                        url = url,
+                        headers = headers,
+                        titleHint = title,
+                        explicitType = explicit,
+                        isMasterPlaylist = isMaster
+                    )
                 }
             }
 
             @JavascriptInterface
-            fun onVideoPlayStateChanged(isPlaying: Boolean, srcUrl: String, title: String) {
+            fun onVideoPlayStateChanged(isPlaying: Boolean, srcUrl: String, title: String, duration: Double) {
                 mainHandler.post {
-                    viewModel.onVideoPlayStateChanged(isPlaying, srcUrl, title)
+                    viewModel.onVideoPlayStateChanged(
+                        isPlaying = isPlaying,
+                        srcUrl = srcUrl,
+                        titleHint = title,
+                        durationSeconds = duration,
+                        userAgent = userAgent
+                    )
                 }
             }
         }
 
         webView.addJavascriptInterface(bridge, "StreamLiteBridge")
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(
+                webView,
+                "StreamLiteMsg",
+                setOf("*")
+            ) { _, message, _, _, replyProxy ->
+                frameReplyProxies.add(replyProxy)
+                val data = message.data
+                if (!data.isNullOrBlank()) {
+                    mainHandler.post {
+                        viewModel.handleWebMessage(data, userAgent)
+                    }
+                }
+            }
+        }
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(
+                webView,
+                VideoSniffer.VIDEO_HOOK_JS,
+                setOf("*")
+            )
+            if (viewModel.uiState.value.adBlockEnabled) {
+                adBlockScriptHandler = WebViewCompat.addDocumentStartJavaScript(
+                    webView,
+                    AdBlocker.COSMETIC_AND_POPUP_BLOCK_JS,
+                    setOf("*")
+                )
+            }
+        }
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -216,6 +287,7 @@ fun BrowserScreen(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                frameReplyProxies.clear()
                 if (!url.isNullOrBlank()) {
                     viewModel.onPageStarted(url)
                 }
@@ -272,6 +344,8 @@ fun BrowserScreen(
         }
 
         onDispose {
+            runCatching { adBlockScriptHandler?.remove() }
+            frameReplyProxies.clear()
             webView.destroy()
         }
     }
@@ -367,7 +441,7 @@ fun BrowserScreen(
                 },
                 onHome = {
                     webView.stopLoading()
-                    webView.evaluateJavascript("document.querySelectorAll('video').forEach(v => v.pause());", null)
+                    pauseAllVideosInFrames()
                     viewModel.goHome()
                 },
                 onOpenAdBlock = { viewModel.setShowAdBlockSheet(true) },
@@ -410,10 +484,7 @@ fun BrowserScreen(
                         video = activeVideo,
                         onDownload = { viewModel.downloadVideo(activeVideo) },
                         onFullscreen = {
-                            webView.evaluateJavascript(
-                                "document.querySelectorAll('video').forEach(function(v){ try{ v.pause(); }catch(e){} });",
-                                null
-                            )
+                            pauseAllVideosInFrames()
                             viewModel.openFullscreenPlayer(context, activeVideo)
                         },
                         onCopy = { viewModel.copyVideoUrl(context, activeVideo) },
@@ -430,10 +501,7 @@ fun BrowserScreen(
             onDismiss = { viewModel.setShowDetectedSheet(false) },
             onPlayFullscreen = { video ->
                 viewModel.setShowDetectedSheet(false)
-                webView.evaluateJavascript(
-                    "document.querySelectorAll('video').forEach(function(v){ try{ v.pause(); }catch(e){} });",
-                    null
-                )
+                pauseAllVideosInFrames()
                 viewModel.openFullscreenPlayer(context, video)
             },
             onDownload = { video ->

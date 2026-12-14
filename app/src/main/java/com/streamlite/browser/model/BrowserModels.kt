@@ -15,6 +15,8 @@ data class DetectedVideo(
     val title: String,
     val type: StreamType,
     val headers: Map<String, String> = emptyMap(),
+    val isMasterPlaylist: Boolean = false,
+    val isLikelyAd: Boolean = false,
     val detectedAt: Long = System.currentTimeMillis()
 )
 
