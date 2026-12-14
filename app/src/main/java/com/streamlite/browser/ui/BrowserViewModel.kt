@@ -53,6 +53,7 @@ data class BrowserUiState(
     val showProxySheet: Boolean = false,
     val proxyHost: String = "",
     val proxyPort: Int = 8080,
+    val autoProxyEnabled: Boolean = true,
     val toastMessage: String? = null
 ) {
     val shouldShowOverlayButtons: Boolean
@@ -98,6 +99,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             subtitle = "Open-source & public domain videos",
             url = "https://archive.org/details/movies"
         )
+    )
+
+    // Built-in free public proxy list (auto-rotated for protected video playback)
+    val builtInProxies = listOf(
+        "51.158.68.68:8811",
+        "51.89.181.7:3128",
+        "13.89.212.120:3128",
+        "3.139.78.83:8080",
+        "18.136.18.182:8080",
+        "15.206.225.25:80",
+        "54.209.220.160:80",
+        "52.90.4.186:3128",
+        "35.164.187.34:3128",
+        "13.233.160.45:8080"
     )
 
     fun normalizeUrl(rawInput: String): String {
@@ -412,14 +427,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             video.url
         }
 
+        // Auto-proxy rotation: use built-in proxy if no manual proxy set
+        val (finalProxyHost, finalProxyPort) = if (_uiState.value.proxyHost.isNotBlank()) {
+            _uiState.value.proxyHost to _uiState.value.proxyPort
+        } else if (_uiState.value.autoProxyEnabled && builtInProxies.isNotEmpty()) {
+            // Rotate proxy based on current time (changes every 10 minutes)
+            val index = (System.currentTimeMillis() / (10 * 60 * 1000) % builtInProxies.size).toInt()
+            val proxy = builtInProxies[index]
+            val parts = proxy.split(":")
+            parts[0] to parts[1].toInt()
+        } else {
+            "" to 8080
+        }
+
         val intent = VideoPlayerActivity.createIntent(
             context = context,
             url = resolvedUrl,
             title = video.title,
             headers = video.headers,
             streamType = video.type,
-            proxyHost = _uiState.value.proxyHost,
-            proxyPort = _uiState.value.proxyPort
+            proxyHost = finalProxyHost,
+            proxyPort = finalProxyPort
         )
         context.startActivity(intent)
     }
